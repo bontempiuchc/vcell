@@ -1,0 +1,255 @@
+# BMDB flapping probe: BIOMD0000001065 (plus 457, 613, 547) on GitHub-hosted runners.
+# Investigation of #2077 / #2005, open question 1 in the project handoff. NOT FOR MERGE.
+#
+# Manually triggered only. It builds the image exactly as NightlyBMDB_CLI.yml's build job does (minus
+# the Python test runs and the Slack/tmate failure steps), then runs the models in 20 parallel jobs on
+# the nightly's runner type. Each job runs 547, 613 and 457 once (as warm-up, the way other models
+# precede 1065 in the nightly), then 1065 three times, each in a fresh container, with --keepTempFiles.
+# A final job merges everything into summary.md.
+name: BMD flapping probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  python-version: "3.10"
+  poetry-version: "2.0"
+  CORPUS_SHA: 6a09daf46af1bb89e4857436b623a7b8720863ad
+  IMAGE: vcell-probe:ci
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.python-version }}
+
+      - name: Install poetry
+        run: python3 -m pip install poetry==${{ env.poetry-version }}
+
+      - name: Install other python dependencies
+        run: python3 -m pip install -r requirements.txt
+
+      - name: Python packages (as the nightly, without their test runs)
+        run: |
+          for p in vcell-cli-utils docker/swarm/vcell-admin pythonCopasiOpt/vcell-opt pythonVtk \
+                   python-utils python-restclient pythonData; do
+            ( cd "$p" && poetry install ) || exit 1
+          done
+
+      - name: Setup Java for Build
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      - name: Build VCell Jars
+        run: mvn clean install dependency:copy-dependencies -DskipTests=True
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+
+      - name: Build and Export
+        uses: docker/build-push-action@v3
+        with:
+          context: .
+          file: ./Dockerfile
+          tags: ${{ env.IMAGE }}
+          outputs: type=docker,dest=/tmp/image.tar
+          build-args: |
+            MAX_JAVA_MEM=5734
+
+      - name: Upload image
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-image
+          path: /tmp/image.tar
+          retention-days: 3
+
+  probe:
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    steps:
+      - name: Download image
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+          path: /tmp/docker
+
+      - name: Load image
+        run: docker load --input /tmp/docker/image.tar
+
+      - name: Checkout the four models (pinned corpus)
+        uses: actions/checkout@v4
+        with:
+          repository: sys-bio/temp-biomodels
+          ref: ${{ env.CORPUS_SHA }}
+          path: corpus
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            omex_files/BIOMD0000001065.omex
+            omex_files/BIOMD0000000457.omex
+            omex_files/BIOMD0000000613.omex
+            omex_files/BIOMD0000000547.omex
+
+      - name: Record the environment
+        run: |
+          mkdir -p out
+          {
+            echo "job: ${{ matrix.job }}"
+            echo "runner: ${RUNNER_NAME:-?} ${ImageOS:-?} ${ImageVersion:-?}"
+            grep -m1 "model name" /proc/cpuinfo
+            echo "flags: $(grep -m1 -o -w -e fma -e avx2 -e avx512f /proc/cpuinfo | sort -u | tr '\n' ' ')"
+            echo "nproc: $(nproc)"
+            free -m | sed -n 2p
+            docker image inspect "$IMAGE" --format 'image: {{.Id}}'
+            echo "container glibc: $(docker run --rm --entrypoint ldd "$IMAGE" --version | head -1)"
+            echo "container java: $(docker run --rm --entrypoint java "$IMAGE" -version 2>&1 | head -1)"
+            echo "solver: $(docker run --rm --entrypoint sha256sum "$IMAGE" /usr/local/app/vcell/installDir/localsolvers/linux64/vcell-ode/SundialsSolverStandalone_x64)"
+            sha256sum corpus/omex_files/*.omex
+          } > out/env.txt
+          cat out/env.txt
+
+      - name: Run the models
+        run: |
+          set +e
+          mkdir -p out/inputs out/logs work
+          printf 'job\tmodel\trun\tstart_utc\tload1\twall_s\texit\tstatus\tfailure_type\tfailure_line\tjscl_timeouts\ttimeout_reactions\tfail_t\tinput_sha256\thoist_order\n' > out/results.tsv
+          run_model() {
+            local model=$1 n=$2 i d
+            for i in $(seq 1 "$n"); do
+              d="$PWD/work/${model}_run${i}"
+              mkdir -p "$d"
+              cp "corpus/omex_files/${model}.omex" "$d/"
+              local load1 start t0 rc wall summ status ftype fline timeouts reactions fail_t cv sha hoist
+              load1=$(cut -d' ' -f1 /proc/loadavg)
+              start=$(date -u +%FT%TZ)
+              t0=$(date +%s.%N)
+              docker run --rm -v "$d":/root "$IMAGE" execute-omex -d -i "/root/${model}.omex" \
+                -o /root/output --keepTempFiles --timeout_ms=300000 > "$d/console.log" 2>&1
+              rc=$?
+              wall=$(echo "$(date +%s.%N) - $t0" | bc)
+              summ=$(find "$d" -name exec_summary.json | head -1)
+              read -r status ftype fline < <(python3 -I - "$summ" <<'PY'
+          import json, sys, re
+          try:
+              d = json.load(open(sys.argv[1]))
+          except Exception:
+              print("NO_SUMMARY - -"); sys.exit()
+          desc = (d.get("failure_desc") or "-").strip().splitlines()
+          line = re.sub(r"\s+", " ", desc[0] if desc else "-").replace("\t", " ")[:200] or "-"
+          print(d.get("status") or "?", d.get("failure_type") or "-", line)
+          PY
+              )
+              timeouts=$(grep -c "timeout simplify using JSCL" "$d/console.log")
+              reactions=$(grep -A1 "timeout simplify using JSCL" "$d/console.log" \
+                | grep -o "transformed lumped reaction [A-Za-z0-9_]*" | awk '{print $4}' | paste -sd, -)
+              fail_t=$(grep -o "At t = [-0-9.eE+]*" "$d/console.log" | head -1 | awk '{print $4}')
+              cv=$(find "$d" -name '*.cvodeInput' | head -1)
+              sha=-
+              if [ -n "$cv" ]; then
+                sha=$(sed -E 's/SimID_[0-9]+/SimID_X/g' "$cv" | sha256sum | cut -c1-64)
+                [ -f "out/inputs/${model}_${sha}.cvodeInput" ] || sed -E 's/SimID_[0-9]+/SimID_X/g' "$cv" > "out/inputs/${model}_${sha}.cvodeInput"
+              fi
+              hoist=$(grep -o "hoisted initial condition of '[^']*'" "$d/console.log" | sed "s/.*of '//; s/'//" | paste -sd' ' -)
+              gzip -c "$d/console.log" > "out/logs/${model}_run${i}.log.gz"
+              printf '%s\t%s\t%s\t%s\t%s\t%.1f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "${{ matrix.job }}" "$model" "$i" "$start" "$load1" "$wall" "$rc" "$status" "$ftype" "$fline" \
+                "$timeouts" "${reactions:--}" "${fail_t:--}" "$sha" "${hoist:--}" >> out/results.tsv
+              echo "job ${{ matrix.job }} ${model} run${i}: ${status} ${ftype} timeouts=${timeouts} input=${sha:0:8} t=${fail_t:--}"
+            done
+          }
+          run_model BIOMD0000000547 1
+          run_model BIOMD0000000613 1
+          run_model BIOMD0000000457 1
+          run_model BIOMD0000001065 3
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-job-${{ matrix.job }}
+          path: out/
+          retention-days: 14
+
+  summarize:
+    needs: probe
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all job results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: probe-job-*
+          path: all
+
+      - name: Summarize
+        run: |
+          python3 -I - all > summary.md <<'PY'
+          import collections, csv, glob, os, re, sys
+          root = sys.argv[1]
+          rows, envs = [], {}
+          for d in sorted(glob.glob(os.path.join(root, "probe-job-*"))):
+              job = d.rsplit("-", 1)[1]
+              env = open(os.path.join(d, "env.txt")).read() if os.path.exists(os.path.join(d, "env.txt")) else ""
+              cpu = re.search(r"model name\s*:\s*(.*)", env)
+              flags = re.search(r"flags: (.*)", env)
+              glibc = re.search(r"container glibc: (.*)", env)
+              envs[job] = (cpu.group(1).strip() if cpu else "?", flags.group(1).strip() if flags else "?",
+                           glibc.group(1).strip() if glibc else "?")
+              p = os.path.join(d, "results.tsv")
+              if os.path.exists(p):
+                  rows += list(csv.DictReader(open(p), delimiter="\t"))
+          KNOWN = {"32c8fb02": "devchris passing input", "3f3da096": "devchris failing (bare)",
+                   "992d63a2": "devchris failing (Docker)"}
+          out = []
+          w = out.append
+          w("# BMD flapping probe: summary\n")
+          w(f"{len(envs)} jobs, {len(rows)} runs.\n")
+          w("## Runners\n")
+          for k, v in collections.Counter(envs.values()).most_common():
+              w(f"- {v} jobs: {k[0]} | flags: {k[1]} | {k[2]}")
+          w("")
+          for model in ["BIOMD0000001065", "BIOMD0000000457", "BIOMD0000000613", "BIOMD0000000547"]:
+              mr = [r for r in rows if r["model"] == model]
+              if not mr:
+                  continue
+              w(f"## {model} ({len(mr)} runs)\n")
+              w("Outcomes: " + ", ".join(f"{n}× {s}/{t}" for (s, t), n in
+                                        collections.Counter((r["status"], r["failure_type"]) for r in mr).most_common()) + "\n")
+              w("| JSCL timeouts | timed-out reactions | input (sha256, 8) | hoist order | outcome | runs |")
+              w("|---|---|---|---|---|---|")
+              c = collections.Counter((r["jscl_timeouts"], r["timeout_reactions"], r["input_sha256"][:8],
+                                       r["hoist_order"], r["status"] if r["status"] == "PASSED"
+                                       else r["failure_type"] + ("" if r["fail_t"] == "-" else " t=" + r["fail_t"]))
+                                      for r in mr)
+              for (to, rx, sha, ho, oc), n in sorted(c.items(), key=lambda kv: -kv[1]):
+                  label = f"{sha}" + (f" ({KNOWN[sha]})" if sha in KNOWN else "")
+                  w(f"| {to} | {rx} | {label} | {ho if len(ho) < 80 else ho[:77] + '…'} | {oc} | {n} |")
+              w("")
+              by_cpu = collections.Counter((envs.get(r["job"], ("?",) * 3)[0], envs.get(r["job"], ("?",) * 3)[1], r["status"]) for r in mr)
+              w("By runner CPU: " + "; ".join(f"{cpu} [{fl}] {st}: {n}" for (cpu, fl, st), n in sorted(by_cpu.items())) + "\n")
+          print("\n".join(out))
+          PY
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          cat summary.md
+
+      - name: Upload summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-summary
+          path: summary.md
+          retention-days: 14
